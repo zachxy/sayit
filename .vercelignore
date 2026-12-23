@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+.venv
+.claude
+usage.json
+__pycache__
+.DS_Store

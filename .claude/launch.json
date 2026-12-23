@@ -1,0 +1,4 @@
+{"version":"0.0.1","configurations":[
+ {"name":"say-it","runtimeExecutable":".venv/bin/python","runtimeArgs":["app.py"],"port":5055},
+ {"name":"say-it-demo","runtimeExecutable":".venv/bin/python","runtimeArgs":["app.py","--demo"],"port":5055}
+]}

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Say It</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <p class="name">Say It</p>
+  <details class="settings">
+    <summary>Settings</summary>
+    <div class="settings-panel">
+      <label>My gender (used to match the voice)
+        <select id="gender">
+          <option value="">Not chosen yet</option>
+          <option value="Female">Woman</option>
+          <option value="Male">Man</option>
+          <option value="any">Another gender, or not said</option>
+        </select>
+      </label>
+      <label>Colours
+        <select id="theme"><option value="auto">Same as my device</option><option value="light">Light</option><option value="dark">Dark</option></select>
+      </label>
+      <button type="button" class="quiet" id="forget">Forget my saved choices</button>
+      <button type="button" class="quiet" id="clear">Delete all phrases and sounds</button>
+    </div>
+  </details>
+</header>
+
+<p id="demo" class="banner" hidden><strong>Demo mode.</strong> Translations and scores are samples. They do not come from Claude or Azure. The position of each word in your recording is a guess, so some word blocks may be cut in the wrong place.</p>
+
+<main>
+  <ol class="steps" id="steps">
+    <li data-step="write">Write</li>
+    <li data-step="check">Check</li>
+    <li data-step="say">Say it</li>
+  </ol>
+
+  <form id="write" class="write">
+    <div class="field">
+      <label for="from">I speak</label>
+      <select id="from"></select>
+    </div>
+    <div class="field text">
+      <label for="text">What do you want to say?</label>
+      <textarea id="text" rows="3" placeholder="Can I order this in a large?"></textarea>
+      <p class="hint" id="count" hidden></p>
+    </div>
+    <div class="field">
+      <label for="to">Translate to</label>
+      <select id="to"></select>
+    </div>
+    <button class="main" id="go">Translate</button>
+  </form>
+  <section id="history" class="history" aria-label="Your phrases" hidden></section>
+
+  <section id="summary" class="summary" hidden>
+    <p><span id="summary-text"></span> <span class="hint" id="summary-lang"></span></p>
+    <div class="row">
+      <button type="button" class="quiet" id="star" hidden></button>
+      <button type="button" class="quiet" id="change">New phrase</button>
+    </div>
+  </section>
+
+  <section id="view"></section>
+  <details class="privacy">
+    <summary class="more">Privacy</summary>
+    <p>What you type is sent to Claude (Anthropic) to be translated. The translation and your voice recording are sent to Microsoft Azure to be spoken and scored. This app does not keep your recordings.</p>
+    <p>Your phrases, stars and settings are saved only in this browser, on this device. Please do not type private information.</p>
+  </details>
+</main>
+<div class="messages">
+  <p id="status" class="status" role="status"></p>
+  <div id="error" class="error" role="alert" hidden></div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
