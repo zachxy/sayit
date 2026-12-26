@@ -9,7 +9,7 @@ from datetime import date
 
 # kind: (what to call it, setting in .env, per minute, per day)
 DEFAULTS = {
-    "claude": ("Claude requests", "LIMIT_CLAUDE", 20, 200),
+    "claude": ("Claude requests", "LIMIT_CLAUDE", 30, 200),
     # Voices and scoring share this. Azure's free tier refuses both after about 20 requests in a minute.
     "azure": ("Azure requests", "LIMIT_AZURE", 18, 1000),
 }
@@ -44,9 +44,15 @@ class Limits:
             pass
         return name, minute, day
 
-    def take(self, kind, count=1, person=None):
-        """Use up `count` requests, or raise LimitReached and use none."""
+    def take(self, kind, count=1, person=None, early=False):
+        """Use up `count` requests, or raise LimitReached and use none.
+
+        Early requests are made while someone is still typing. They may use only half of each limit,
+        so there is always room for the requests people ask for.
+        """
         name, minute, day = self.allowed(kind)
+        if early:
+            minute, day = minute // 2, day // 2
         with self.lock:
             now, recent = self.clock(), self.recent[kind]
             if self.today() != self.day:
@@ -69,7 +75,7 @@ class Limits:
 
 
 # On a shared website one person may use only part of the total: per minute, per day.
-PER_PERSON = {"claude": (6, 60), "azure": (14, 250)}
+PER_PERSON = {"claude": (12, 60), "azure": (14, 250)}
 
 
 class WebsiteLimits:
@@ -82,7 +88,7 @@ class WebsiteLimits:
     def __init__(self, clock=time.time):
         self.clock, self.lock, self.counts = clock, threading.Lock(), {}
 
-    def take(self, kind, count=1, person="unknown"):
+    def take(self, kind, count=1, person="unknown", early=False):
         name, minute, day = Limits.allowed(kind)
         own_minute, own_day = PER_PERSON[kind]
         now = int(self.clock())
@@ -98,7 +104,7 @@ class WebsiteLimits:
         with self.lock:
             self.counts = {k: v for k, v in self.counts.items() if k[0] in (this_minute, today)}
             for key, limit, message, pause in checks:
-                if self.counts.get(key, 0) + count > limit:
+                if self.counts.get(key, 0) + count > (limit // 2 if early else limit):
                     raise LimitReached(message, pause)
             for key, *_ in checks:
                 self.counts[key] = self.counts.get(key, 0) + count

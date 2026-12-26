@@ -5,12 +5,16 @@ import json
 import os
 import re
 import sys
+import time
 import wave
 from collections import OrderedDict
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 import anthropic
+import httpx
 import requests
 from flask import Flask, Response, jsonify, request
 
@@ -126,10 +130,10 @@ class Problem(Exception):
         self.message, self.status = message, status
 
 
-def spend(kind, count=1):
+def spend(kind, count=1, early=False):
     """Count paid requests before making them. Vercel sets the address itself, so it cannot be faked."""
     address = request.headers.get("X-Forwarded-For", "") if HOSTED else ""
-    quota.take(kind, count, person=hashlib.sha256(address.encode()).hexdigest()[:16])
+    quota.take(kind, count, person=hashlib.sha256(address.encode()).hexdigest()[:16], early=early)
 
 
 def owner_problem(message):
@@ -138,10 +142,17 @@ def owner_problem(message):
     return Problem("The app is not working right now. Please tell the person who sent you the link." if HOSTED else message)
 
 
-def ask_claude(system, payload, schema):
-    spend("claude")
+@lru_cache(maxsize=1)
+def claude():
+    """One shared client, so later requests reuse the open connection."""
+    return anthropic.Anthropic(timeout=60)
+
+
+def stream_claude(system, payload, schema):
+    """Yield Claude's JSON answer as it grows. The last value is the whole answer."""
+    text = ""
     try:
-        response = anthropic.Anthropic(timeout=60).beta.messages.create(
+        with claude().beta.messages.stream(
             model=MODEL,
             max_tokens=16000,
             system=system,
@@ -150,7 +161,11 @@ def ask_claude(system, payload, schema):
             output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
-        )
+        ) as stream:
+            for piece in stream.text_stream:
+                text += piece
+                yield text
+            stop_reason = stream.get_final_message().stop_reason
     except anthropic.AuthenticationError:
         raise owner_problem("Claude did not accept the API key. Check ANTHROPIC_API_KEY in the .env file.")
     except anthropic.RateLimitError:
@@ -158,20 +173,30 @@ def ask_claude(system, payload, schema):
     except anthropic.APIStatusError as e:
         app.logger.error("Claude error %s: %s", e.status_code, e.message)
         raise owner_problem("Claude could not answer. The details are in the terminal window.")
-    except anthropic.APIConnectionError:
+    except (anthropic.APIConnectionError, httpx.TransportError):
         raise Problem("Could not reach Claude. Check your internet connection, then try again.", 503)
     except (anthropic.AnthropicError, TypeError) as e:  # raised when no credentials are found
         app.logger.error("Claude setup: %s", e)
         raise owner_problem("Claude is not set up yet. Add ANTHROPIC_API_KEY to the .env file, then restart the app.")
-    if response.stop_reason == "refusal":
+    if stop_reason == "refusal":
         raise Problem("Claude could not translate this text. Try writing it a different way.", 422)
-    text = "".join(b.text for b in response.content if b.type == "text")
-    if response.stop_reason != "end_turn":
+    if stop_reason != "end_turn":
         raise Problem("Claude's answer was incomplete. Please try again.")
+
+
+def whole(text):
     try:
         return json.loads(text)
     except ValueError:
         raise Problem("Claude's answer was incomplete. Please try again.")
+
+
+def ask_claude(system, payload, schema):
+    spend("claude")
+    text = ""
+    for text in stream_claude(system, payload, schema):
+        pass
+    return whole(text)
 
 
 def azure(kind, path, method="POST", **kwargs):
@@ -182,8 +207,12 @@ def azure(kind, path, method="POST", **kwargs):
         raise owner_problem("Azure Speech is not set up yet. Add AZURE_SPEECH_KEY and AZURE_SPEECH_REGION "
                             "to the .env file, then restart the app.")
     headers = {"Ocp-Apim-Subscription-Key": key, "User-Agent": "say-it", **kwargs.pop("headers")}
+    send = lambda: requests.request(method, f"https://{region}.{kind}.speech.microsoft.com{path}", headers=headers, timeout=40, **kwargs)
     try:
-        r = requests.request(method, f"https://{region}.{kind}.speech.microsoft.com{path}", headers=headers, timeout=40, **kwargs)
+        r = send()
+        if r.status_code in (401, 429):  # Often only a short pause is needed, so try once more.
+            time.sleep(1.5)
+            r = send()
     except requests.RequestException:
         raise Problem("Could not reach Azure Speech. Check your internet connection and AZURE_SPEECH_REGION.", 503)
     # When its limit is reached, Azure can answer 401 to a key that is correct.
@@ -204,6 +233,7 @@ def recognise(target):
     def run(audio, text):
         if DEMO:
             return demo.recognise(audio, text, target)
+        spend("azure")  # Counted here, so every real request counts once.
         params = {"ReferenceText": text, "GradingSystem": "HundredMark", "Granularity": "Word",
                   "Dimension": "Comprehensive", "EnableMiscue": "True"}
         return azure("stt", "/speech/recognition/conversation/cognitiveservices/v1",
@@ -270,8 +300,11 @@ def index():
 
 @app.get("/api/config")
 def config():
-    return jsonify(demo=DEMO, native=NATIVE, languages={k: v[0] for k, v in LANGUAGES.items()}, max_text=MAX_TEXT,
+    answer = jsonify(demo=DEMO, native=NATIVE, languages={k: v[0] for k, v in LANGUAGES.items()}, max_text=MAX_TEXT,
                    azure=bool(os.environ.get("AZURE_SPEECH_KEY") and os.environ.get("AZURE_SPEECH_REGION")))
+    # Vercel keeps this near visitors, so the page does not wait for the server to wake up. A new deployment clears it.
+    answer.headers["Cache-Control"] = "public, max-age=0, s-maxage=86400"
+    return answer
 
 
 @app.post("/api/translate")
@@ -285,13 +318,30 @@ def translate():
         result = demo.translate(text, target, answers)
         if not result:
             raise Problem("This is demo mode. It only knows the example sentence, in French or Thai.", 422)
-        return jsonify(result)
+        return lines([result])
     payload = {"text": text, "translate_to": f"{LANGUAGES[target][0]} ({target})", "reader_speaks": NATIVE[native],
                "answers": answers}
     if final:
         payload["instruction"] = ('Do not ask any more questions. Return the translation. Where an answer is '
                                   '"not sure", choose the safest polite everyday option and say which in the note.')
-    result = ask_claude(TRANSLATE_SYSTEM, payload, TRANSLATE_SCHEMA)
+    spend("claude", early=bool(data.get("early")))
+    steps = translation_steps(payload, final)
+    first = next(steps)  # Problems before the first step still get a normal error answer.
+    return lines(chain([first], steps))
+
+
+def translation_steps(payload, final):
+    """Yield the sentence as soon as it is ready, then the full result with the word-by-word parts."""
+    text, shown = "", False
+    for text in stream_claude(TRANSLATE_SYSTEM, payload, TRANSLATE_SCHEMA):
+        # "meaning" is the field after the translation and its phonetics, so those two are complete.
+        ready = None if shown else re.search(r',\s*"meaning"\s*:', text)
+        if ready:
+            shown = True
+            start = json.loads(text[:ready.start()] + "}")
+            if start["translation"]:
+                yield {"status": "partial", "translation": start["translation"], "phonetic": start["phonetic"]}
+    result = whole(text)
     result["questions"] = [q for q in result["questions"] if len(q["options"]) >= 2][:3]
     for chunk in result["chunks"]:
         words = [w for w in chunk["words"] if scoring.letters(w["text"])]
@@ -304,7 +354,18 @@ def translate():
         raise Problem("Claude did not return a translation. Please try again.")
     else:
         result["status"] = "questions"
-    return jsonify(result)
+    yield result
+
+
+def lines(steps):
+    """Send each step at once, as one line of JSON."""
+    def run():
+        try:
+            for step in steps:
+                yield json.dumps(step, ensure_ascii=False) + "\n"
+        except Problem as e:
+            yield json.dumps({"error": e.message}) + "\n"
+    return Response(run(), mimetype="application/x-ndjson", headers={"Cache-Control": "no-store, no-transform"})
 
 
 def voices_for(target):
@@ -330,16 +391,30 @@ def voices_for(target):
 
 @app.get("/api/voices")
 def voices():
-    return jsonify(voices_for(locale(request.args.get("to"))))
+    response = jsonify(voices_for(locale(request.args.get("to"))))
+    if _voices:  # Vercel keeps the full list for a day, so new copies of the app do not ask Azure again.
+        response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=86400"
+    return response
+
+
+def voice_field(data, target):
+    voice = data.get("voice")
+    if not isinstance(voice, str) or not re.fullmatch(re.escape(target) + r"-[A-Za-z0-9:]+", voice):
+        raise Problem("Choose a voice from the list.", 400)
+    return voice
+
+
+def word_lists(data, sentence):
+    """The words of each piece, such as [["je", "peux"], ["avoir", "ça"]]."""
+    clean = lambda items: [t.strip() for t in items if isinstance(t, str) and scoring.letters(t)]
+    return [w for w in (clean(p) for p in data.get("pieces") or [] if isinstance(p, list)) if w][:12] or [[sentence]]
 
 
 @app.post("/api/speak")
 def speak():
     data = body()
     text, target = text_field(data, "text", 1000), locale(data.get("to"))
-    voice = data.get("voice")
-    if not isinstance(voice, str) or not re.fullmatch(re.escape(target) + r"-[A-Za-z0-9:]+", voice):
-        raise Problem("Choose a voice from the list.", 400)
+    voice = voice_field(data, target)
     if (voice, text) in _sounds:
         _sounds.move_to_end((voice, text))
         return Response(_sounds[voice, text], mimetype="audio/mpeg")
@@ -347,18 +422,17 @@ def speak():
     # Slow playback happens in the browser, because Azure's HD voices ignore speed settings.
     ssml = (f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{target}'>"
             f"<voice name='{voice}'>{escape(text)}</voice></speak>")
-    r = azure("tts", "/cognitiveservices/v1", data=ssml.encode(), headers={
-        "Content-Type": "application/ssml+xml", "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3"})
-    _sounds[voice, text] = r.content
+    sound = azure("tts", "/cognitiveservices/v1", data=ssml.encode(), headers={
+        "Content-Type": "application/ssml+xml", "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3"}).content
+    _sounds[voice, text] = sound
     while len(_sounds) > 300:
         _sounds.popitem(last=False)
-    return Response(r.content, mimetype="audio/mpeg")
+    return Response(sound, mimetype="audio/mpeg")
 
 
-@app.post("/api/assess")
-def assess():
+def recording():
+    """The sentence and its words travel in a header (base64 JSON) because the body is the audio."""
     target = locale(request.args.get("to"))
-    # The sentence and its pieces travel in a header (base64 JSON) because the body is the audio.
     try:
         practice = json.loads(base64.b64decode(request.headers.get("X-Practice", "")))
         audio = scoring.Audio.from_wav(request.get_data())
@@ -366,14 +440,24 @@ def assess():
         raise Problem("The recording could not be read. Please record again.", 400)
     practice = practice if isinstance(practice, dict) else {}
     sentence = text_field(practice, "text", 1000)
-    clean = lambda items: [t.strip() for t in items if isinstance(t, str) and scoring.letters(t)]
-    # Each piece is a list of words, such as [["je", "peux"], ["avoir", "ça"]].
-    pieces = [w for w in (clean(p) for p in practice.get("pieces") or [] if isinstance(p, list)) if w][:12]
-    pieces = pieces or [[sentence]]
-    if not DEMO:  # One request to find the words, then one for each piece.
-        spend("azure", 1 + len(pieces) if len(pieces) > 1 else 1)
+    return target, audio, sentence, word_lists(practice, sentence)
+
+
+@app.post("/api/find-words")
+def find_words():
+    """Where each word is in a sentence said by the voice. A word said alone can sound different."""
+    target, audio, sentence, pieces = recording()
     try:
-        return jsonify(scoring.assess(audio, sentence, pieces, recognise(target), Problem))
+        return jsonify(scoring.find_words(audio, sentence, pieces, recognise(target)))
+    except scoring.NothingHeard:
+        return jsonify([])  # The page then asks for each word on its own.
+
+
+@app.post("/api/assess")
+def assess():
+    target, audio, sentence, pieces = recording()
+    try:
+        return jsonify(scoring.assess(audio, sentence, pieces, recognise(target), (Problem, limits.LimitReached)))
     except scoring.NothingHeard:
         raise Problem("No clear speech was heard. Move closer to the microphone, then try again.", 422)
 

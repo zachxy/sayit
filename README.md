@@ -32,12 +32,12 @@ There is no sign-in: anyone with the link can use the app, and your keys pay for
 Do not drag this folder into the browser to deploy it: it contains `.env`.
 
 ## Limits
-To protect your spending, the app allows 20 Claude requests a minute (200 a day) and 18 Azure requests a minute (1000 a day). Everyone using the app shares these. Change them in `.env`: see `.env.example`. Daily totals are kept in `usage.json`.
+To protect your spending, the app allows 30 Claude requests a minute (200 a day) and 18 Azure requests a minute (1000 a day). Everyone using the app shares these. Change them in `.env`: see `.env.example`. Daily totals are kept in `usage.json`.
 
-On Vercel, one person (one internet address) can also use only part of that: 6 Claude and 14 Azure requests a minute, 60 and 250 a day. Change this in `PER_PERSON` in `limits.py`. People on the same Wi-Fi share an address. These counts are kept in memory: they start again when Vercel restarts the app, and each running copy counts separately. So they are approximate, and steps 1 and 2 above are the real protection.
+On Vercel, one person (one internet address) can also use only part of that: 12 Claude and 14 Azure requests a minute, 60 and 250 a day. Change this in `PER_PERSON` in `limits.py`. People on the same Wi-Fi share an address. These counts are kept in memory: they start again when Vercel restarts the app, and each running copy counts separately. So they are approximate, and steps 1 and 2 above are the real protection.
 
 ## Where your data goes
-Typed text goes to Claude (Anthropic). The translation and your recording go to Azure. The server does not save recordings or phrases. It keeps sounds it recently made in memory for a while. Phrases, stars, sounds and choices are kept in the browser. On Vercel, the app keeps a scrambled form of each address in memory for up to a day, to count usage.
+Typed text goes to Claude (Anthropic), also while someone pauses typing, before they press Translate. They can turn that off in Settings. The translation and your recording go to Azure. The server does not save recordings or phrases. It keeps sounds it recently made in memory for a while. Phrases, stars, sounds and choices are kept in the browser. On Vercel, the app keeps a scrambled form of each address in memory for up to a day, to count usage.
 
 ## Files
 - `app.py`: server, Claude prompts, Azure calls, language list

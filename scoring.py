@@ -1,15 +1,18 @@
-"""Find each piece of the sentence in one recording, then score every piece separately."""
+"""Find and score each word of a sentence in one recording, with as few Azure requests as possible."""
 import array
 import io
 import unicodedata
 import wave
-from concurrent.futures import ThreadPoolExecutor
 
 RATE = 16000
 HOP = 0.01      # seconds between loudness readings
-REACH = 0.09    # how far a cut may move from where Azure put it, in seconds
-EDGE = 0.03     # seconds of quiet kept next to a word when there is a pause
-SILENCE = 0.3   # seconds of quiet added around a piece, which speech tools expect
+PAUSE = 0.06    # a longer gap than this between two words is a pause, in seconds
+BEFORE = 0.05   # extra sound kept before a word: Azure's times are more often late than early
+AFTER = 0.01    # extra sound kept after a word
+TINY = 0.12     # a word shorter than this is hard to hear alone, so it joins a neighbour
+SILENCE = 0.3   # seconds of quiet added around a clip, which speech tools expect
+GAP = 0.2       # seconds of quiet between clips that are sent together
+DOUBT = 60      # words that score lower than this are heard a second time
 
 
 class NothingHeard(Exception):
@@ -94,7 +97,7 @@ def group(words, pieces):
     return groups
 
 
-def locate(audio, start, sentence, pieces, recognise):
+def locate(audio, start, sentence, pieces, recognise, extra):
     """Find the words of every piece. Azure can stop listening at a pause, so carry on after it."""
     _, words = parse(recognise(audio.cut(start, audio.seconds), sentence), start)
     groups = group(words, pieces)
@@ -106,7 +109,7 @@ def locate(audio, start, sentence, pieces, recognise):
     if after < len(pieces) and audio.seconds - end > 0.5:
         rest = pieces[after:]
         try:
-            groups[after:] = locate(audio, end, (" " if " " in sentence else "").join(rest), rest, recognise)
+            groups[after:] = locate(audio, end, (" " if " " in sentence else "").join(rest), rest, extra, extra)
         except NothingHeard:
             pass
     return groups
@@ -119,85 +122,33 @@ def quiet_level(levels):
     return max(noise * 1.5, noise + (voice - noise) * 0.06)
 
 
-def refine(levels, words):
-    """Move each cut to the quietest moment near it. Neighbouring words never share sound."""
-    words = sorted((w for w in words if w["end"] is not None), key=lambda w: w["start"])
-    if not words or not levels:
+def second_listen(audio, pieces, groups, recognise):
+    """Azure sometimes marks a well-spoken word very low. Hear all doubtful pieces again, in one request.
+
+    A real mistake scores low both times, so each word keeps its better score."""
+    said = lambda words: [w for w in words if w["end"] is not None]
+    doubtful = [i for i, words in enumerate(groups) if any(w["kind"] == "said" and w["score"] < DOUBT for w in words)]
+    if not doubtful:
         return
-    quiet, total = quiet_level(levels), len(levels) * HOP
-    is_quiet = lambda i: 0 <= i < len(levels) and levels[i] <= quiet
-    # A cut may take at most a quarter of a word from each side, so short words survive.
-    lows = [w["end"] - (w["end"] - w["start"]) / 4 for w in words]
-    highs = [w["start"] + (w["end"] - w["start"]) / 4 for w in words[1:]]
-    for a, b, low, high in zip(words, words[1:], lows, highs):
-        low, high = min(low, high), max(low, high)
-        first = int(max(low, min(a["end"], b["start"]) - REACH) / HOP)
-        last = min(len(levels) - 1, max(first, int(min(high, max(a["end"], b["start"]) + REACH) / HOP)))
-        if first > last:
-            continue
-        best = min(range(first, last + 1), key=levels.__getitem__)
-        left = right = best
-        while is_quiet(left - 1) and left * HOP > low:
-            left -= 1
-        while is_quiet(right + 1) and right * HOP < high:
-            right += 1
-        if (right - left) * HOP > 2 * EDGE:  # A real pause: end one word early in it, start the next one late in it.
-            a["end"], b["start"] = left * HOP + EDGE, right * HOP - EDGE
-        else:
-            a["end"] = b["start"] = (best + 0.5) * HOP
-    # The outer edges: keep going until it is quiet, so the first and last sounds are whole.
-    i = int(words[0]["start"] / HOP)
-    stop = i - int(REACH / HOP)
-    while i > max(0, stop) and not is_quiet(i):
-        i -= 1
-    words[0]["start"] = max(0, i * HOP - EDGE)
-    i = min(len(levels) - 1, int(words[-1]["end"] / HOP))
-    stop = i + int(REACH / HOP)
-    while i < min(len(levels) - 1, stop) and not is_quiet(i):
-        i += 1
-    words[-1]["end"] = min(total, i * HOP + EDGE)
-
-
-def score_piece(audio, piece, words, recognise, is_error, only=False):
-    """Score one piece from its own clip. Falls back to the first listen if the clip is too short to judge.
-
-    `only` means the recording holds just this piece, so there is nothing to cut out and score again."""
-    heard = [w for w in words if w["end"] is not None]
-    result = {"text": piece, "words": words, "start": None, "end": None,
-              "score": round(sum(w["score"] for w in words) / len(words)) if words else 0}
-    if not heard:
-        return result, False
-    start, end = min(w["start"] for w in heard), max(w["end"] for w in heard)
-    result.update(start=start, end=end)
-    if only:
-        return result, False
+    quiet = bytes(int(GAP * RATE) * 2)
+    clips = [audio.cut(max(0, min(w["start"] for w in said(groups[i])) - BEFORE), max(w["end"] for w in said(groups[i])) + AFTER).pcm
+             for i in doubtful]
+    texts = [pieces[i] for i in doubtful]
     try:
-        overall, again = parse(recognise(audio.cut(start, end).padded(), piece), start - SILENCE)
+        _, words = parse(recognise(Audio(quiet.join(clips)).padded(), " ".join(texts)))
     except NothingHeard:
-        return result, False
-    except is_error:
-        return result, True
-    missed = lambda ws: sum(w["kind"] == "missed" for w in ws)
-    if overall is None or not again or missed(again) > missed(words):
-        return result, False  # Cutting the clip lost a word that was heard the first time.
-    if [(w["word"], w["kind"]) for w in again] == [(w["word"], w["kind"]) for w in words]:
-        for new, old in zip(again, words):  # Times from the full sentence are steadier than from a short clip.
-            new.update(start=old["start"], end=old["end"])
-            # Either listen can wrongly mark a good word down. A real mistake scores low both times.
-            new["score"] = max(new["score"], old["score"])
-        overall = max(overall, sum(w["score"] for w in again) / len(again))
-    else:
-        for w in again:
-            w["clip"] = True
-    result.update(score=round(overall), words=again)
-    return result, False
+        return
+    for i, again in zip(doubtful, group(words, texts)):
+        if [(w["word"], w["kind"]) for w in again] == [(w["word"], w["kind"]) for w in groups[i]]:
+            for old, new in zip(groups[i], again):
+                old["score"] = max(old["score"], new["score"])
 
 
-def blocks(pieces, results):
+def blocks(pieces, groups):
     """One block per word of the translation. Azure may split words differently, so match by position."""
     out, index = [], 0
-    for words, result in zip(pieces, results):
-        heard_in, end = group(result["words"], words), 0
+    for words, heard_words in zip(pieces, groups):
+        heard_in, end = group(heard_words, words), 0
         for i, heard in enumerate(heard_in):
             end += len(letters(words[i]))
             spoken = [w for w in heard if w["kind"] != "extra"]
@@ -229,27 +180,63 @@ def blocks(pieces, results):
     return done
 
 
-def assess(audio, sentence, word_lists, recognise, is_error):
-    """word_lists holds the words of each piece. Returns the overall score and one block per word."""
+def join_tiny(found, pieces, spaced):
+    """Very short words cannot be judged by ear on their own, so they share a block: "un petit"."""
+    piece_of = [i for i, words in enumerate(pieces) for _ in words]
+    length = lambda b: b["end"] - b["start"]
+    found, i = list(found), 0
+
+    def together(a, b):
+        return (0 <= a and b < len(found) and found[a]["kind"] == found[b]["kind"] == "said"
+                and piece_of[found[a]["first"]] == piece_of[found[b]["first"]]
+                and found[b]["start"] - found[a]["end"] <= PAUSE)
+
+    while i < len(found):
+        if found[i]["kind"] == "said" and length(found[i]) < TINY:
+            # Small words usually belong to the next word. In Japanese and Thai they follow the word they belong to.
+            spots = [(i, i + 1), (i - 1, i)] if spaced else [(i - 1, i), (i, i + 1)]
+            spot = next((s for s in spots if together(*s)), None)
+            if spot:
+                a, b = found[spot[0]], found[spot[1]]
+                sizes = [x["last"] - x["first"] + 1 for x in (a, b)]
+                score = round((a["score"] * sizes[0] + b["score"] * sizes[1]) / sum(sizes))
+                found[spot[0]:spot[1] + 1] = [{**a, "last": b["last"], "end": b["end"], "score": score}]
+                i = spot[0]
+                continue
+        i += 1
+    return found
+
+
+def with_margins(found, seconds):
+    """Azure's own word times are the best cuts. Moving them to a quiet moment made them worse: words are quiet inside too."""
+    for b in found:
+        if b["start"] is not None:
+            b.update(start=round(max(0, b["start"] - BEFORE), 3), end=round(min(seconds, b["end"] + AFTER), 3))
+    return found
+
+
+def find_words(audio, sentence, word_lists, recognise):
+    """Where each word is in a sentence that was said correctly."""
+    gap = " " if " " in sentence else ""
+    groups = locate(audio, 0, sentence, [gap.join(words) for words in word_lists], recognise, recognise)
+    found = with_margins(blocks(word_lists, groups), audio.seconds)
+    return [{k: b[k] for k in ("first", "last", "start", "end")} for b in found if b["kind"] == "said"]
+
+
+def assess(audio, sentence, word_lists, recognise, errors):
+    """word_lists holds the words of each piece. Returns the overall score and one block per word.
+
+    Uses one request, or two when a word scores low. `errors` are the ones that must not spoil a second request."""
+    def extra(clip, text):
+        try:
+            return recognise(clip, text)
+        except errors:
+            raise NothingHeard  # The first answer is good enough to show.
+
     gap = " " if " " in sentence else ""
     pieces = [gap.join(words) for words in word_lists]
-    levels = audio.loudness()
-    groups = locate(audio, 0, sentence, pieces, recognise)
-    refine(levels, [w for g in groups for w in g])
-    job = lambda i: score_piece(audio, pieces[i], groups[i], recognise, is_error, len(pieces) == 1)
-    with ThreadPoolExecutor(4) as pool:
-        done = list(pool.map(job, range(len(pieces))))
-    # Azure's free tier may allow one request at a time, so retry failures one by one.
-    results = [job(i)[0] if failed else result for i, (result, failed) in enumerate(done)]
-    if any([w.pop("clip", False) for r in results for w in r["words"]]):
-        refine(levels, [w for r in results for w in r["words"]])
-    for r in results:
-        heard = [w for w in r["words"] if w["end"] is not None]
-        if heard:
-            r["start"], r["end"] = min(w["start"] for w in heard), max(w["end"] for w in heard)
-    for item in [x for r in results for x in (r, *r["words"])]:
-        if item["start"] is not None:
-            item["start"] = round(max(0, item["start"]), 3)
-            item["end"] = round(min(audio.seconds, item["end"]), 3)
-    size = [max(1, sum(w["kind"] != "extra" for w in r["words"])) for r in results]
-    return {"score": round(sum(r["score"] * n for r, n in zip(results, size)) / sum(size)), "words": blocks(word_lists, results)}
+    groups = locate(audio, 0, sentence, pieces, recognise, extra)
+    second_listen(audio, pieces, groups, extra)
+    needed = [w["score"] for g in groups for w in g if w["kind"] != "extra"]
+    found = join_tiny(blocks(word_lists, groups), word_lists, bool(gap))
+    return {"score": round(sum(needed) / max(1, len(needed))), "words": with_margins(found, audio.seconds)}

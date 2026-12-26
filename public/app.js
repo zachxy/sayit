@@ -44,6 +44,26 @@ async function api(path, options) {
 }
 const post = (path, data) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
 
+// Reads an answer that arrives in steps, one line of JSON each. Returns the last step.
+async function readSteps(response, onStep) {
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let waiting = "", last = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    waiting += decoder.decode(value, { stream: !done });
+    const parts = waiting.split("\n");
+    waiting = parts.pop();
+    for (const part of parts) {
+      last = JSON.parse(part);
+      if (last.error) throw new Error(last.error);
+      onStep(last);
+    }
+    if (done) break;
+  }
+  if (!last || last.status === "partial") throw new Error("The answer was cut off. Please try again.");
+  return last;
+}
+
 const say = (message) => { $("status").textContent = message; };
 function showError(error) {
   $("error").hidden = !error;
@@ -83,7 +103,10 @@ $("text").oninput = () => {
   const left = config.max_text - $("text").value.length;
   $("count").hidden = left > 60;
   $("count").textContent = left >= 0 ? `${left} characters left` : `${-left} characters too long`;
+  prepareSoon();
 };
+$("to").onchange = $("from").onchange = () => prepareSoon();
+$("go").onpointerenter = $("go").onfocus = () => prepare();
 $("text").onkeydown = (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) $("write").requestSubmit();
 };
@@ -94,16 +117,70 @@ $("write").onsubmit = (e) => {
   if (!text) { showError(new Error("There is no text yet. Type what you want to say.")); $("text").focus(); return; }
   const to = $("to").value, from = $("from").value;
   store.set("to", to); store.set("from", from);
-  const same = phrases.find((p) => p.to === to && p.from === from && plain(p.text) === plain(text));
+  const same = savedPhrase(text, from, to);
   if (same) return openPhrase(same);
   startTranslating(text, from, to);
 };
 
-function startTranslating(text, from, to) {
+const savedPhrase = (text, from, to) => phrases.find((p) => p.to === to && p.from === from && plain(p.text) === plain(text));
+
+// The person's word form for a language, such as krap or ka, if they chose one before.
+function savedAnswers(to) {
   const form = store.get("forms", {})[to];
-  job = { text, to, from, answers: form ? [{ ...form, saved: true }] : [], queue: [] };
+  return form ? [{ ...form, saved: true }] : [];
+}
+
+function startTranslating(text, from, to) {
+  job = { text, to, from, answers: savedAnswers(to), queue: [] };
   run++;
-  if (store.get("gender", "")) translate(false); else askGender();
+  if (store.get("gender", "")) return translate(false);
+  askGender();
+  prepare(job); // Claude works while the person answers.
+}
+
+/* Getting ready early: starts translating when typing pauses, so there is little or no wait later */
+
+const PAUSE = 600;       // Milliseconds without typing
+const EARLY_TRIES = 3;   // For one phrase, so slow typing does not cost much
+let ahead = null, earlyTries = 0, pauseTimer = 0;
+
+const requestData = ({ text, from, to, answers }, final) =>
+  ({ text, from, to, answers: answers.map(({ question, answer }) => ({ question, answer })), final });
+
+function requestTranslation(wanted, final, early) {
+  const data = requestData(wanted, final);
+  const stop = new AbortController();
+  const request = { key: JSON.stringify(data), step: null, onStep: null, cancel: () => stop.abort() };
+  request.result = api("/api/translate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...data, early }), signal: stop.signal })
+    .then((response) => readSteps(response, (step) => { request.step = step; request.onStep?.(step); }));
+  return request;
+}
+
+function dropAhead() {
+  ahead?.cancel();
+  ahead = null;
+}
+
+function prepareSoon() {
+  clearTimeout(pauseTimer);
+  pauseTimer = setTimeout(prepare, PAUSE);
+}
+
+function prepare(wanted) {
+  clearTimeout(pauseTimer);
+  if (!wanted) {
+    if ($("write").hidden || config.demo || store.get("early", "on") === "off") return;
+    const text = $("text").value.trim(), from = $("from").value, to = $("to").value;
+    if (text.length < 3 || text.length > config.max_text || savedPhrase(text, from, to)) return;
+    if (earlyTries >= EARLY_TRIES) return;
+    wanted = { text, from, to, answers: savedAnswers(to) };
+  }
+  if (ahead?.key === JSON.stringify(requestData(wanted, false))) return;
+  dropAhead();
+  earlyTries++;
+  const request = ahead = requestTranslation(wanted, false, true);
+  // If it fails, say nothing: the normal request runs when the person presses Translate.
+  request.result.catch(() => { if (ahead === request) ahead = null; });
 }
 
 function showSummary() {
@@ -131,11 +208,29 @@ function askGender() {
 async function translate(final) {
   const mine = run;
   showError(null);
-  say("Translating. This can take a few seconds.");
+  say("Translating.");
   $("go").disabled = true;
+  clearTimeout(pauseTimer);
+  earlyTries = 0;
+  // Shows the sentence as soon as it is ready. The word-by-word parts follow.
+  const onStep = (step) => {
+    if (mine !== run || step.status !== "partial") return;
+    say("");
+    showSummary();
+    job.result = step;
+    showResult();
+  };
+  const follow = (request) => {
+    request.onStep = onStep;
+    if (request.step) onStep(request.step);
+    return request.result;
+  };
   try {
-    const answers = job.answers.map(({ question, answer }) => ({ question, answer }));
-    const result = await (await post("/api/translate", { text: job.text, from: job.from, to: job.to, answers, final })).json();
+    const ready = ahead?.key === JSON.stringify(requestData(job, final)) ? ahead : null;
+    if (!ready) dropAhead();
+    ahead = null;
+    const now = () => follow(requestTranslation(job, final, false));
+    const result = await (ready ? follow(ready).catch((error) => { if (mine !== run) throw error; return now(); }) : now());
     if (mine !== run) return;
     say("");
     showSummary();
@@ -143,18 +238,20 @@ async function translate(final) {
       job.queue = result.questions; job.position = 0;
       askQuestion();
     } else {
+      const shown = job.result?.translation === result.translation && job.result.phonetic === result.phonetic && $("rest");
       job.result = result;
       savePhrase();
-      showResult();
+      if (shown) finishResult(); else showResult();
     }
   } catch (error) {
     if (mine !== run) return;
     say(""); showError(error);
     if ($("write").hidden) {
-      show(el("div", { className: "row" }, el("button", { className: "main", textContent: "Try again", onclick: () => translate(final) })));
+      $("star").hidden = true;
+      show(el("div", { className: "row" }, el("button", { className: "main", textContent: "Try again", onclick: () => { view.replaceChildren(); translate(final); } })));
     }
   } finally {
-    $("go").disabled = false;
+    if (mine === run) $("go").disabled = false;
   }
 }
 
@@ -290,6 +387,42 @@ async function getSound(voice, text, to) {
   return response.blob();
 }
 
+// The sentence said by the voice, and where each word is in it. A word cut from its sentence keeps the right sound.
+// It uses the sound that Listen already saved, so it costs one Azure request for each sentence and voice.
+const sentences = new Map();
+function sentenceWords(voice, to) {
+  const text = job.result.translation, pieces = wordLists(), url = `${soundUrl(voice, text)}?words`;
+  if (!sentences.has(url)) {
+    const loading = (async () => {
+      const box = await window.caches?.open("sayit-sounds").catch(() => null);
+      const known = await box?.match(soundUrl(voice, text)) && await box.match(url); // Times only fit the sound they came from.
+      const { audio, wav } = await toWav(await getSound(voice, text, to));
+      if (known) return { audio, words: await known.json() };
+      const response = await sendSound("/api/find-words", to, text, pieces, wav);
+      if (await box?.match(soundUrl(voice, text))) await box.put(url, response.clone()).catch(() => {});
+      return { audio, words: await response.json() };
+    })();
+    sentences.set(url, loading);
+    loading.catch(() => sentences.delete(url)); // Try again on the next press.
+  }
+  return sentences.get(url);
+}
+
+function sendSound(path, to, text, pieces, wav) {
+  const header = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify({ text, pieces }))));
+  return api(`${path}?to=${to}`, { method: "POST", headers: { "Content-Type": "audio/wav", "X-Practice": header }, body: wav });
+}
+
+// One word of that sentence as its own sound, or null if the word was not found in it.
+async function wordSound(voice, to, word) {
+  const { words, audio } = await sentenceWords(voice, to), rate = audio.sampleRate;
+  const found = words.filter((w) => w.last >= word.first && w.first <= word.last);
+  if (!found.length) return null;
+  const cut = audio.getChannelData(0).slice(Math.min(...found.map((w) => w.start)) * rate, Math.max(...found.map((w) => w.end)) * rate);
+  const fade = rate * 0.01; // Stops a cut word from clicking.
+  return URL.createObjectURL(wavFile(cut.map((s, i) => s * Math.min(1, i / fade, (cut.length - i) / fade)), rate));
+}
+
 // Removes sounds that no saved phrase uses any more.
 async function tidySounds() {
   const box = await window.caches?.open("sayit-sounds").catch(() => null);
@@ -307,18 +440,28 @@ function showResult() {
   setStep("say");
   const r = job.result;
   const text = (props) => el("p", { ...props });
-  $("star").hidden = false;
-  starButton($("star"), job.phrase);
   show(
     el("div", { className: "panel" },
       el("h2", { textContent: `Say this in ${config.languages[job.to]}` }),
       text({ className: "translation", lang: job.to, textContent: r.translation }),
       text({ className: "phonetic", textContent: r.phonetic }),
-      text({ textContent: `This means: ${r.meaning}` }),
       el("div", { className: "row" },
         el("button", { className: "main", textContent: "Listen", onclick: () => play(r.translation) }),
         el("button", { textContent: "Listen slowly", onclick: () => play(r.translation, true) })),
       voicePicker(),
+      el("div", { id: "rest", className: "rest" }, el("p", { className: "hint", textContent: "Getting the meaning and the practice." }))),
+    el("div", { className: "panel", id: "practice", hidden: true }));
+  if (r.chunks) finishResult();
+}
+
+// Adds the parts that arrive after the sentence. Nothing above them moves.
+function finishResult() {
+  const r = job.result;
+  const text = (props) => el("p", { ...props });
+  $("star").hidden = false;
+  starButton($("star"), job.phrase);
+  $("rest").replaceChildren(...[
+      text({ textContent: `This means: ${r.meaning}` }),
       r.chunks.length > 1 ? el("details", {},
         el("summary", { className: "more", textContent: "Learn it in small pieces" }),
         el("ul", { className: "chunks" }, ...r.chunks.map((c) => el("li", {},
@@ -326,8 +469,9 @@ function showResult() {
           el("div", {}, el("b", { lang: job.to, textContent: c.text }), el("div", { className: "say", textContent: c.phonetic }), el("div", { className: "hint", textContent: c.meaning })))))) : null,
       r.note ? text({ className: "note", textContent: r.note }) : null,
       job.reopened ? el("div", { className: "note again" }, el("span", { textContent: "This is your saved translation." }),
-        el("button", { className: "quiet", textContent: "Translate again", onclick: () => { view.replaceChildren(); $("star").hidden = true; startTranslating(job.text, job.from, job.to); } })) : null),
-    el("div", { className: "panel", id: "practice" }));
+        el("button", { className: "quiet", textContent: "Translate again", onclick: () => { view.replaceChildren(); $("star").hidden = true; startTranslating(job.text, job.from, job.to); } })) : null,
+  ].filter(Boolean));
+  $("practice").hidden = false;
   showPractice();
 }
 
@@ -390,7 +534,7 @@ function stopPlaying() {
   if ("speechSynthesis" in window) speechSynthesis.cancel();
 }
 
-async function play(text, slow = false, block = null) {
+async function play(text, slow = false, block = null, word = null) {
   if (recorder) return; // Do not record our own voice.
   const mine = run, to = job.to;
   stopPlaying(); showError(null); say("");
@@ -399,9 +543,13 @@ async function play(text, slow = false, block = null) {
   speakerTag.src = SILENCE;
   speakerTag.play().catch(() => {});
   try {
-    const voice = (await chosenVoice(to)).id, key = [voice, text].join("|");
+    const voice = (await chosenVoice(to)).id;
+    if (mine !== run) return;
+    const key = [voice, word ? `${job.result.translation}|${word.first}-${word.last}` : text].join("|");
     if (!sounds.has(key)) {
-      sounds.set(key, URL.createObjectURL(await getSound(voice, text, to)));
+      if (word) say("Getting the sound.");
+      const cut = word && await wordSound(voice, to, word);
+      sounds.set(key, cut || URL.createObjectURL(await getSound(voice, text, to)));
     }
     if (mine !== run || recorder) return;
     say("");
@@ -528,8 +676,7 @@ async function record(button, { text, pieces, seconds, prompt, checking, done })
     say(checking);
     try {
       const { sound, wav } = await toWav(new Blob(parts, { type: active.mimeType }));
-      const header = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify({ text, pieces }))));
-      const result = await (await api(`/api/assess?to=${job.to}`, { method: "POST", headers: { "Content-Type": "audio/wav", "X-Practice": header }, body: wav })).json();
+      const result = await (await sendSound("/api/assess", job.to, text, pieces, wav)).json();
       if (mine !== run) return;
       finish();
       done(result, sound);
@@ -542,10 +689,12 @@ async function record(button, { text, pieces, seconds, prompt, checking, done })
   button.onclick = stop;
 }
 
+const wordLists = () => job.result.chunks.map((c) => c.words.map((w) => w.text));
+
 function recordSentence(e) {
   record(e.currentTarget, {
-    text: job.result.translation, pieces: job.result.chunks.map((c) => c.words.map((w) => w.text)), seconds: MAX_SECONDS,
-    prompt: "Recording. Say the sentence now.", checking: "Checking each piece. This can take a few seconds.",
+    text: job.result.translation, pieces: wordLists(), seconds: MAX_SECONDS,
+    prompt: "Recording. Say the sentence now.", checking: "Checking your words. This can take a few seconds.",
     done(result, sound) { myRecording = sound; showScore(result); },
   });
 }
@@ -578,6 +727,10 @@ async function toWav(blob) {
   const source = offline.createBufferSource();
   source.buffer = audio; source.connect(offline.destination); source.start();
   const sound = await offline.startRendering(), samples = sound.getChannelData(0);
+  return { audio, sound, wav: wavFile(samples, rate) };
+}
+
+function wavFile(samples, rate) {
   const data = new DataView(new ArrayBuffer(44 + samples.length * 2));
   const word = (at, s) => [...s].forEach((c, i) => data.setUint8(at + i, c.charCodeAt(0)));
   word(0, "RIFF"); data.setUint32(4, 36 + samples.length * 2, true); word(8, "WAVEfmt ");
@@ -585,7 +738,7 @@ async function toWav(blob) {
   data.setUint32(24, rate, true); data.setUint32(28, rate * 2, true); data.setUint16(32, 2, true); data.setUint16(34, 16, true);
   word(36, "data"); data.setUint32(40, samples.length * 2, true);
   samples.forEach((s, i) => data.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 0x7fff, true));
-  return { sound, wav: new Blob([data], { type: "audio/wav" }) };
+  return new Blob([data], { type: "audio/wav" });
 }
 
 function rate(score, kind) {
@@ -631,7 +784,7 @@ function column(word) {
   const [style, label] = rate(word.score, word.kind);
   const extra = word.kind === "extra", missed = word.kind === "missed";
   const top = extra ? el("div", { className: "word blank" }, el("small", { textContent: "Not needed" }))
-    : el("button", { className: "word correct", "aria-label": `Correct voice: ${word.text}, ${word.meaning}`, onclick: (e) => { choose(word); play(word.text, true, e.currentTarget); } },
+    : el("button", { className: "word correct", "aria-label": `Correct voice: ${word.text}, ${word.meaning}`, onclick: (e) => { choose(word); play(word.text, true, e.currentTarget, word); } },
       el("b", { lang: job.to, textContent: word.text }), el("small", { textContent: word.phonetic }));
   const mine = el("button", { className: `word mine ${style}`, onclick: (e) => { choose(word); if (!missed) playMine(e.currentTarget, word.start, word.end, word.sound); } },
     el("b", { lang: job.to, textContent: word.text }), el("small", { textContent: word.kind === "said" ? `${word.score} ${label}` : label }));
@@ -666,7 +819,7 @@ async function coach(words, tip) {
     tip.replaceChildren(el("h3", { textContent: "One thing to work on" }),
       el("p", {}, el("b", { lang: job.to, textContent: advice.word }), ` (${advice.phonetic})`),
       el("p", { textContent: advice.tip }),
-      el("div", {}, el("button", { textContent: "Hear this word slowly", onclick: () => play(advice.word, true) })));
+      el("div", {}, el("button", { textContent: "Hear this word slowly", onclick: () => play(advice.word, true, null, words.find((w) => w.text === advice.word && w.kind !== "extra")) })));
   } catch {
     if (mine === run) tip.lastChild.textContent = "A tip is not available right now. Press the word with the lowest score to hear it, then record again.";
   }
@@ -686,7 +839,7 @@ $("clear").onclick = async () => {
   phrases = []; lastDeleted = null;
   store.set(phrasesKey(), []);
   await window.caches?.delete("sayit-sounds");
-  sounds.clear();
+  sounds.clear(); sentences.clear();
   button.textContent = "Deleted";
   goToWrite();
 };
@@ -725,4 +878,7 @@ $("forget").onclick = () => { store.set("forms", {}); setGender(""); if ($("voic
   phrases = store.get(phrasesKey(), []);
   showHistory();
   tidySounds().catch(() => {});
+  $("early").value = store.get("early", "on");
+  $("early").onchange = () => { store.set("early", $("early").value); if ($("early").value === "off") { clearTimeout(pauseTimer); dropAhead(); } };
+  loadVoices($("to").value).catch(() => {}); // Also wakes the server while the person types.
 })();

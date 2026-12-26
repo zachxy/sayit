@@ -6,6 +6,7 @@
 <title>Say It</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/style.css">
+<link rel="preload" href="/api/config" as="fetch" crossorigin>
 </head>
 <body>
 <header class="top">
@@ -23,6 +24,9 @@
       </label>
       <label>Colours
         <select id="theme"><option value="auto">Same as my device</option><option value="light">Light</option><option value="dark">Dark</option></select>
+      </label>
+      <label>Start translating while I type
+        <select id="early"><option value="on">On (faster)</option><option value="off">Off</option></select>
       </label>
       <button type="button" class="quiet" id="forget">Forget my saved choices</button>
       <button type="button" class="quiet" id="clear">Delete all phrases and sounds</button>
@@ -68,7 +72,7 @@
   <section id="view"></section>
   <details class="privacy">
     <summary class="more">Privacy</summary>
-    <p>What you type is sent to Claude (Anthropic) to be translated. The translation and your voice recording are sent to Microsoft Azure to be spoken and scored. This app does not keep your recordings.</p>
+    <p>What you type is sent to Claude (Anthropic) to be translated. To be fast, this starts when you pause typing, before you press Translate. You can turn that off in Settings. The translation and your voice recording are sent to Microsoft Azure to be spoken and scored. This app does not keep your recordings.</p>
     <p>Your phrases, stars and settings are saved only in this browser, on this device. Please do not type private information.</p>
   </details>
 </main>
